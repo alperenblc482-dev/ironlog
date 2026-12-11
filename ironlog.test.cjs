@@ -6,7 +6,17 @@ const scripts=[...fs.readFileSync('index.html','utf8').matchAll(/<script(?: src=
 function browser(data=new Map(), options={}) {
   const elements=new Map(),events=new Map();
   let now=1800000000000;
-  const el=k=>{if(!elements.has(k))elements.set(k,{style:{},innerHTML:'',value:'',insertAdjacentHTML(pos,html){this.innerHTML=html+this.innerHTML}});return elements.get(k)};
+  const el=k=>{
+    if(!elements.has(k))elements.set(k,{
+      style:{},innerHTML:'',value:'',
+      insertAdjacentHTML(pos,html){this.innerHTML=html+this.innerHTML},
+      querySelector(){return null},
+      scrollIntoView(){},
+      showModal(){this.open=true},
+      close(){this.open=false}
+    });
+    return elements.get(k);
+  };
   const context=vm.createContext({window:{addEventListener:(k,fn)=>events.set(k,fn),dispatchEvent:e=>events.get(e.type)?.(e)},
     CustomEvent:class{constructor(type,opts){Object.assign(this,{type},opts)}},navigator:{onLine:true},
     document:{getElementById:el,querySelector:el},location:{protocol:'http:'},setInterval(){},setTimeout(){},clearTimeout(){},
@@ -55,4 +65,60 @@ test('configured project opens sign-in without changing device records',()=>{
   const b=browser(new Map([['ironlog-v1','{"week":2}']]),{cloud:true});
   assert.match(b.el('#app').innerHTML,/Giriş yap/);
   assert.equal(b.data.get('ironlog-v1'),'{"week":2}');
+});
+test('a substitution stays in position through reload and preserves both exercises and the timer',()=>{
+  const b=browser();
+  b.run("day=1;nav('workout');edit('shoulder',0,'kg','25');edit('shoulder',0,'reps','8');draft().rows.shoulder[0].done=true;edit('shoulder',1,'kg','27.5')");
+  const originalPosition=b.run("PLAN[1][3].indexOf('shoulder')");
+  const before=b.run("draft().firstSetAt");
+  b.run("showExerciseChange('shoulder')");
+  assert.match(b.el('swapDialog').innerHTML,/Yakın alternatifler/);
+  assert.match(b.el('swapDialog').innerHTML,/Dumbbell Shoulder Press/);
+  b.run("replaceExercise('shoulder','db-shoulder')");
+  assert.equal(b.el('swapDialog').open,false);
+  assert.equal(b.run('activeExercises(draft())['+originalPosition+']'),'db-shoulder');
+  assert.equal(b.run('PLAN[1][3]['+originalPosition+']'),'shoulder');
+  assert.equal(b.run("draft().rows['db-shoulder'][0].kg"),'');
+  assert.equal(b.run('workoutSets(draft()).done'),1);
+  assert.match(b.el('#app').innerHTML,/Değiştirilen hareketlerdeki tamamlanmış setler/);
+  b.advance(60_000);
+  b.run("edit('db-shoulder',0,'kg','12');edit('db-shoulder',0,'reps','10');draft().rows['db-shoulder'][0].done=true;save()");
+  const reopened=browser(b.data);
+  reopened.run("day=1;nav('workout')");
+  assert.equal(reopened.run("draft().firstSetAt"),before);
+  assert.equal(reopened.run("currentExercise(draft(),'shoulder')"),'db-shoulder');
+  reopened.run("replaceExercise('shoulder','shoulder')");
+  assert.equal(reopened.run("draft().rows.shoulder[1].kg"),'27.5');
+  reopened.run("replaceExercise('shoulder','db-shoulder');finish()");
+  assert.equal(reopened.run("JSON.stringify(S.history[0].exercises.map(e=>[e.id,e.sets[0].kg]).sort())"),
+    JSON.stringify([['db-shoulder',12],['shoulder',25]]));
+  assert.equal(reopened.run("currentExercise(draft(),'shoulder')"),'shoulder');
+});
+test('substitutions reject reserved exercises and survive a backup round trip',()=>{
+  const b=browser();
+  b.run("day=1;nav('workout');replaceExercise('shoulder','flat-db')");
+  assert.equal(b.run("currentExercise(draft(),'shoulder')"),'shoulder');
+  b.run("replaceExercise('shoulder','barbell-overhead-press');addExercise('barbell-overhead-press')");
+  assert.equal(b.run("PLAN[1][3].includes('barbell-overhead-press')"),false);
+  assert.equal(b.run("normalizeBackup(JSON.parse(JSON.stringify(S)),profile).drafts.B.replacements.shoulder"),'barbell-overhead-press');
+  assert.throws(()=>b.run("let backupCopy=JSON.parse(JSON.stringify(S));backupCopy.drafts.B.replacements.shoulder='flat-db';normalizeBackup(backupCopy,profile)"));
+});
+test('the library places new exercises at the requested slot, including after a temporarily substituted exercise',()=>{
+  const b=browser();
+  b.run("day=1;nav('workout');replaceExercise('neutral-lat','pullup');libraryState.insertAfter='neutral-lat';addExercise('hack-squat')");
+  assert.equal(b.run("PLAN[1][3][1]"),'hack-squat');
+  assert.equal(b.run("activeExercises(draft())[0]"),'pullup');
+  b.run("libraryState.insertAfter='start';addExercise('db-rdl')");
+  const reopened=browser(b.data);
+  assert.equal(reopened.run("PLAN[1][3].slice(0,3).join(',')"),'db-rdl,neutral-lat,hack-squat');
+  assert.equal(reopened.run("PLAN[0][3].includes('hack-squat')"),false);
+});
+test('catalogue finds machine shoulder press in both languages and renders the new demonstrations',()=>{
+  const b=browser();
+  assert.match(b.run("exerciseGroups('MACHINE SHOULDER PRESS')"),/Machine Shoulder Press/);
+  assert.match(b.run("exerciseGroups('OMUZ MAKİNESİ')"),/Machine Shoulder Press/);
+  assert.match(b.run("exerciseGroups('tek kol dambıl row')"),/One-Arm Dumbbell Row/);
+  assert.equal(b.run("DB.filter(e=>e.name==='Machine Shoulder Press').length"),1);
+  assert.equal(b.run("new Set(DB.map(e=>e.id)).size"),76);
+  assert.equal(b.run("DB.every(e=>poseSvg(e.id,0).startsWith('<svg')&&poseSvg(e.id,1).startsWith('<svg'))"),true);
 });
